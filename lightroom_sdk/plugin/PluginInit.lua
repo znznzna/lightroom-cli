@@ -379,6 +379,8 @@ local function registerApiCommands()
     router:register("catalog.removeFromCatalog", CatalogModule.removeFromCatalog, "sync")
     router:register("catalog.getCollectionPhotos", CatalogModule.getCollectionPhotos, "sync")
     router:register("catalog.getDevelopPresets", CatalogModule.getDevelopPresets, "sync")
+    router:register("catalog.importPhotos", CatalogModule.importPhotos, "sync")
+    router:register("catalog.exportPhotos", CatalogModule.exportPhotos, "sync")
 
     -- Preview module commands (registered as sync for catalog API access)
     Logger:info("Registering preview commands...")
@@ -493,4 +495,19 @@ Logger:debug("Configuration loaded: serverHost=" .. config.serverHost .. ", plug
 if config.autoStart then
     Logger:info("Auto-start enabled - will connect to server when menu action is triggered")
     -- Note: Actual connection happens in MenuActions.lua to ensure proper context
+end
+
+-- Windows 实测新增：启动即自动开桥，无需手动点菜单
+if config.autoStart and SimpleSocketBridge then
+    LrTasks.startAsyncTask(function()
+        LrTasks.sleep(6)
+        local bridge = _G.LightroomPythonBridge
+        if bridge and bridge.initialized and not SimpleSocketBridge.isRunning() then
+            Logger:info("Auto-starting CLI bridge")
+            SimpleSocketBridge.start()
+            LrTasks.sleep(1)
+            if bridge.registerSystemCommands then bridge.registerSystemCommands() end
+            if bridge.registerApiCommands then bridge.registerApiCommands() end
+        end
+    end)
 end

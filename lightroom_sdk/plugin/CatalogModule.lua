@@ -1809,4 +1809,94 @@ function CatalogModule.getDevelopPresets(params, callback)
     }))
 end
 
+-- Windows 实测新增：批量导入（Add 不移动）/ 批量导出
+function CatalogModule.importPhotos(params, callback)
+    ensureLrModules()
+    local paths = params.paths
+    if not paths or type(paths) ~= "table" or #paths == 0 then
+        callback(ErrorUtils.createError("MISSING_PARAM", "paths must be a non-empty array"))
+        return
+    end
+    local catalog = LrApplication.activeCatalog()
+    local imported = {}
+    local errors = {}
+    local ok, err = ErrorUtils.safeCall(function()
+        catalog:withWriteAccessDo("Import Photos", function()
+            for _, path in ipairs(paths) do
+                local succ, photo = ErrorUtils.safeCall(function()
+                    return catalog:addPhoto(path)
+                end)
+                if succ and photo then
+                    table.insert(imported, { path = path, id = tostring(photo.localIdentifier) })
+                else
+                    table.insert(errors, { path = path, error = tostring(photo) })
+                end
+            end
+        end, { timeout = 60 })
+    end)
+    if ok then
+        callback(ErrorUtils.createSuccess({ imported = imported, errors = errors, count = #imported }))
+    else
+        callback(ErrorUtils.createError("OPERATION_FAILED", "Import failed: " .. tostring(err)))
+    end
+end
+
+function CatalogModule.exportPhotos(params, callback)
+    ensureLrModules()
+    local photoIds = params.photoIds
+    local outputDir = params.outputDir
+    local quality = tonumber(params.quality) or 92
+    if not photoIds or type(photoIds) ~= "table" or #photoIds == 0 then
+        callback(ErrorUtils.createError("MISSING_PARAM", "photoIds must be a non-empty array"))
+        return
+    end
+    if not outputDir then
+        callback(ErrorUtils.createError("MISSING_PARAM", "outputDir is required"))
+        return
+    end
+    local catalog = LrApplication.activeCatalog()
+    local photos = {}
+    for _, id in ipairs(photoIds) do
+        local photo = catalog:getPhotoByLocalId(tonumber(id))
+        if photo then table.insert(photos, photo) end
+    end
+    if #photos == 0 then
+        callback(ErrorUtils.createError("PHOTO_NOT_FOUND", "No valid photos found"))
+        return
+    end
+    LrTasks.startAsyncTask(function()
+        local LrExportSession = import 'LrExportSession'
+        local LrFileUtils = import 'LrFileUtils'
+        LrFileUtils.createAllDirectories(outputDir)
+        local exportSettings = {
+            LR_export_destinationType = 'specificFolder',
+            LR_export_destinationPathPrefix = outputDir,
+            LR_export_useSubfolder = false,
+            LR_export_useUniqueSubfolder = false,
+            LR_export_format = 'JPEG',
+            LR_export_quality = quality,
+            LR_export_colorSpace = 'sRGB',
+            LR_export_useVideo = false,
+        }
+        local results = {}
+        local ok, err = ErrorUtils.safeCall(function()
+            local session = LrExportSession({
+                photosToExport = photos,
+                exportSettings = exportSettings,
+            })
+            for _, rendition in session:renditions() do
+                local s, pathOrMsg = rendition:waitForRender()
+                if s then
+                    table.insert(results, { path = tostring(pathOrMsg) })
+                end
+            end
+        end)
+        if ok then
+            callback(ErrorUtils.createSuccess({ exported = results, count = #results }))
+        else
+            callback(ErrorUtils.createError("EXPORT_FAILED", "Export failed: " .. tostring(err)))
+        end
+    end)
+end
+
 return CatalogModule
