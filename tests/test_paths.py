@@ -1,3 +1,5 @@
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -14,13 +16,45 @@ class TestGetPortFile:
 
         assert get_port_file() == Path("/custom/path.txt")
 
-    def test_default_uses_tempdir_on_macos(self, monkeypatch):
+    def test_macos_with_tmpdir_uses_tempfile(self, monkeypatch):
         monkeypatch.delenv("LR_PORT_FILE", raising=False)
-        with patch("sys.platform", "darwin"):
-            result = lightroom_sdk.paths.get_port_file()
-        # get_port_file() is platform-independent: always tempfile.gettempdir()
-        # (matches LrPathUtils "temp"). On macOS that's /var/folders/..., not /tmp.
-        assert result == Path(tempfile.gettempdir()) / "lightroom_ports.txt"
+        monkeypatch.setenv("TMPDIR", "/var/folders/xx/abc/T/")
+        monkeypatch.setattr(lightroom_sdk.paths.sys, "platform", "darwin")
+        monkeypatch.setattr(lightroom_sdk.paths.tempfile, "gettempdir", lambda: "/var/folders/xx/abc/T")
+        result = lightroom_sdk.paths.get_port_file()
+        assert result == Path("/var/folders/xx/abc/T") / "lightroom_ports.txt"
+
+    def test_macos_without_tmpdir_uses_darwin_user_temp_dir(self, monkeypatch):
+        """When launched from a GUI app (e.g. Claude Desktop) without TMPDIR, do not fall back to /tmp."""
+        monkeypatch.delenv("LR_PORT_FILE", raising=False)
+        monkeypatch.delenv("TMPDIR", raising=False)
+        monkeypatch.setattr(lightroom_sdk.paths.sys, "platform", "darwin")
+        monkeypatch.setattr(
+            lightroom_sdk.paths.subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(a, 0, stdout="/var/folders/xx/abc/T/\n", stderr=""),
+        )
+        result = lightroom_sdk.paths.get_port_file()
+        assert result == Path("/var/folders/xx/abc/T") / "lightroom_ports.txt"
+
+    def test_macos_without_tmpdir_getconf_failure_falls_back(self, monkeypatch):
+        monkeypatch.delenv("LR_PORT_FILE", raising=False)
+        monkeypatch.delenv("TMPDIR", raising=False)
+        monkeypatch.setattr(lightroom_sdk.paths.sys, "platform", "darwin")
+
+        def boom(*a, **kw):
+            raise FileNotFoundError("getconf")
+
+        monkeypatch.setattr(lightroom_sdk.paths.subprocess, "run", boom)
+        monkeypatch.setattr(lightroom_sdk.paths.tempfile, "gettempdir", lambda: "/tmp")
+        result = lightroom_sdk.paths.get_port_file()
+        assert result == Path("/tmp") / "lightroom_ports.txt"
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS only")
+    def test_darwin_user_temp_dir_real(self):
+        result = lightroom_sdk.paths._darwin_user_temp_dir()
+        assert result is not None
+        assert result.is_dir()
 
     def test_env_override_takes_priority(self, monkeypatch):
         monkeypatch.setenv("LR_PORT_FILE", "/override/ports.txt")
@@ -105,19 +139,6 @@ class TestSystemCommandUsesPathsModule:
         sig = inspect.signature(get_bridge)
         default = sig.parameters["port_file"].default
         assert default is None
-
-
-def test_get_port_file_macos_uses_tempdir():
-    """macOS でも tempfile.gettempdir() を使用すること（/tmp ハードコードではない）"""
-    import os
-
-    from lightroom_sdk.paths import get_port_file
-
-    with patch.dict("os.environ", {}, clear=True):
-        os.environ.pop("LR_PORT_FILE", None)
-        with patch("sys.platform", "darwin"):
-            result = get_port_file()
-        assert result == Path(tempfile.gettempdir()) / "lightroom_ports.txt"
 
 
 def test_get_port_file_windows_uses_tempfile():

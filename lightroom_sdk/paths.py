@@ -4,25 +4,52 @@ OS 横断のパス解決モジュール。
 
 全OS: tempfile.gettempdir() を使用（Lightroom SDK の LrPathUtils.getStandardFilePath("temp") と一致）
 macOS では /tmp ではなく /var/folders/... が実際のテンポラリディレクトリとなるため /tmp ハードコードは不可
+
+On macOS without TMPDIR (e.g. an MCP server launched by a GUI app such as Claude Desktop),
+tempfile.gettempdir() returns /tmp. In that case `getconf DARWIN_USER_TEMP_DIR` gives the
+per-user temp dir that Lightroom uses.
 """
 
 import os
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 PLUGIN_NAME = "lightroom-cli-bridge.lrplugin"
 
 
+def _darwin_user_temp_dir() -> Path | None:
+    """Return the macOS per-user temp dir (/var/folders/.../T/), or None if it cannot be resolved."""
+    try:
+        out = subprocess.run(
+            ["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return Path(out) if out else None
+
+
+def _temp_dir() -> Path:
+    if sys.platform == "darwin" and not os.environ.get("TMPDIR"):
+        darwin_tmp = _darwin_user_temp_dir()
+        if darwin_tmp is not None:
+            return darwin_tmp
+    return Path(tempfile.gettempdir())
+
+
 def get_port_file() -> Path:
     env = os.environ.get("LR_PORT_FILE")
     if env:
         return Path(env)
-    return Path(tempfile.gettempdir()) / "lightroom_ports.txt"
+    return _temp_dir() / "lightroom_ports.txt"
 
 
 def get_lightroom_modules_dir() -> Path:
-    import sys
-
     env = os.environ.get("LR_PLUGIN_DIR")
     if env:
         return Path(env)
