@@ -51,217 +51,298 @@ end
 
 local PreviewModule = {}
 
--- Generate JPEG preview
 local PREVIEW_TIMEOUT = 60  -- seconds to wait for a thumbnail before giving up
+local EXPORT_TIMEOUT = 100  -- seconds; must stay below the 120 s client timeout of preview.generatePreview
+local SIZE_PRESETS = { small = 240, medium = 640, large = 1600 }
 
+-- Render the photo with its CURRENT develop settings via a quick export to a
+-- temporary JPEG. Unlike requestJpegThumbnail this does not depend on
+-- Lightroom's preview cache, which is invalidated by every develop change and
+-- only rebuilt when the photo is shown on screen (stale image or
+-- "error loading thumb"). Must be called from an async task, outside of
+-- catalog read/write access.
+local function renderViaExport(photo, pixelSize, quality)
+    local LrExportSession = import 'LrExportSession'
+    local LrPathUtils = import 'LrPathUtils'
+    local LrFileUtils = import 'LrFileUtils'
+
+    local dir = LrPathUtils.child(LrPathUtils.getStandardFilePath("temp"), "lr-cli-preview")
+    LrFileUtils.createAllDirectories(dir)
+
+    -- API quality is 0-100, export settings expect 0.0-1.0
+    local q = (tonumber(quality) or 90) / 100
+
+    local session = LrExportSession({
+        photosToExport = { photo },
+        exportSettings = {
+            LR_export_destinationType = "specificFolder",
+            LR_export_destinationPathPrefix = dir,
+            LR_export_useSubfolder = false,
+            -- "rename": parallel requests for photos with the same file name must not share a file
+            LR_collisionHandling = "rename",
+            LR_renamingTokensOn = true,
+            LR_tokens = "{{image_name}}_preview",
+            LR_extensionCase = "lowercase",
+            LR_format = "JPEG",
+            LR_jpeg_quality = q,
+            LR_export_colorSpace = "sRGB",
+            LR_size_doConstrain = true,
+            LR_size_doNotEnlarge = true,
+            LR_size_resizeType = "longEdge",
+            LR_size_maxWidth = pixelSize,
+            LR_size_maxHeight = pixelSize,
+            LR_size_units = "pixels",
+            LR_size_resolution = 72,
+            LR_outputSharpeningOn = false,
+            LR_minimizeEmbeddedMetadata = true,
+            LR_removeLocationMetadata = true,
+            LR_useWatermark = false,
+            LR_reimportExportedPhoto = false,
+            LR_includeVideoFiles = false,
+        },
+    })
+
+    session:doExportOnCurrentTask()
+
+    for _, rendition in session:renditions() do
+        local ok, pathOrMessage = rendition:waitForRender()
+        if not ok then
+            return nil, "export failed: " .. tostring(pathOrMessage)
+        end
+        local f = io.open(pathOrMessage, "rb")
+        if not f then
+            LrFileUtils.delete(pathOrMessage)
+            return nil, "cannot open exported file"
+        end
+        local data = f:read("*a")
+        f:close()
+        LrFileUtils.delete(pathOrMessage)
+        return data, nil
+    end
+    return nil, "export produced no rendition"
+end
+
+-- Run renderViaExport with a time limit: Lightroom may show a modal dialog (e.g. "AI Updates
+-- Recommended") and block the export until the user answers it.
+-- Returns data, errorMessage, timedOut.
+local function renderViaExportWithTimeout(photo, pixelSize, quality)
+    local finished, ok, data, err = false, nil, nil, nil
+    LrTasks.startAsyncTask(function()
+        ok, data, err = LrTasks.pcall(renderViaExport, photo, pixelSize, quality)
+        finished = true
+    end)
+
+    local waited = 0
+    while not finished do
+        if waited >= EXPORT_TIMEOUT then
+            return nil, "timed out after " .. EXPORT_TIMEOUT .. "s", true
+        end
+        LrTasks.sleep(0.1)
+        waited = waited + 0.1
+    end
+    if not ok then return nil, tostring(data), false end
+    return data, err, false
+end
+
+-- Legacy path: Lightroom's cached thumbnail. Returns data, errorCode, errorMessage.
+local function renderViaThumbnail(catalog, photo, pixelSize, progressScope, logger)
+    local done = false
+    local jpegData, previewError = nil, nil
+    -- Keep the request handle referenced; otherwise Lightroom may cancel the request
+    local thumbRequest
+
+    catalog:withReadAccessDo(function()
+        thumbRequest = photo:requestJpegThumbnail(pixelSize, pixelSize, function(jpg, errorMessage)
+            if errorMessage then
+                previewError = errorMessage
+            else
+                jpegData = jpg
+            end
+            done = true
+        end)
+    end)
+
+    local waited = 0
+    while not done do
+        LrTasks.sleep(0.1)
+        waited = waited + 0.1
+        if waited >= PREVIEW_TIMEOUT then
+            previewError = "timed out after " .. PREVIEW_TIMEOUT .. "s"
+            break
+        end
+        if progressScope:isCanceled() then
+            logger:info("Preview generation cancelled by user")
+            return nil, "CANCELLED", "Preview generation cancelled by user"
+        end
+    end
+
+    thumbRequest = nil
+    if previewError then
+        logger:error("Preview generation error: " .. previewError)
+        return nil, "GENERATION_FAILED", "Failed to generate preview: " .. previewError
+    end
+    if not jpegData then
+        return nil, "NO_DATA", "Preview generation returned no data"
+    end
+    return jpegData
+end
+
+-- Generate JPEG preview
+-- params.renderMode: "export" (default, current develop settings) or
+--                    "thumbnail" (Lightroom preview cache, legacy behaviour)
 function PreviewModule.generatePreview(params, callback)
     ensureLrModules()
     local logger = getLogger()
     local photoId = params.photoId
     local size = params.size or "large"  -- small, medium, large, or custom number
     local quality = params.quality or 90
-    local format = params.format or "jpeg"
     local base64Encode = params.base64 ~= false  -- default to true
-    
+    local renderMode = params.renderMode or "export"
+
     if not photoId then
+        callback({ error = { code = "MISSING_PHOTO_ID", message = "Photo ID is required" } })
+        return
+    end
+
+    local pixelSize = SIZE_PRESETS[size] or tonumber(size)
+    if not pixelSize then
         callback({
             error = {
-                code = "MISSING_PHOTO_ID",
-                message = "Photo ID is required"
+                code = "INVALID_SIZE",
+                message = "Size must be 'small', 'medium', 'large', or a number"
             }
         })
         return
     end
-    
-    logger:debug("Generating preview for photo: " .. photoId .. " (size: " .. tostring(size) .. ")")
-    
+
+    if renderMode ~= "export" and renderMode ~= "thumbnail" then
+        callback({
+            error = {
+                code = "INVALID_RENDER_MODE",
+                message = "renderMode must be 'export' or 'thumbnail'"
+            }
+        })
+        return
+    end
+
+    logger:debug("Generating preview for photo: " .. photoId .. " (size: " .. pixelSize .. ", mode: " .. renderMode .. ")")
+
     LrTasks.startAsyncTask(function()
         local catalog = LrApplication.activeCatalog()
-        
+        local photo = nil
         catalog:withReadAccessDo(function()
-            local photo = catalog:getPhotoByLocalId(tonumber(photoId))
-            
-            if not photo then
-                callback({
-                    error = {
-                        code = "PHOTO_NOT_FOUND",
-                        message = "Photo with ID " .. photoId .. " not found"
-                    }
-                })
-                return
-            end
-        
-            local progressScope = LrProgressScope({
-            title = "Generating Preview",
-            caption = "Preparing preview generation..."
-        })
-        
-        progressScope:setPortionComplete(0.1)
-            local rawCallback = callback
-            local finished = false
-            callback = function(resp)
-                if not finished then
-                    finished = true
-                    progressScope:done()
-                end
-                rawCallback(resp)
-            end
-            
-            -- Determine pixel size
-            local pixelSize
-            if size == "small" then
-                pixelSize = 240
-            elseif size == "medium" then
-                pixelSize = 640
-            elseif size == "large" then
-                pixelSize = 1024
-            elseif tonumber(size) then
-                pixelSize = tonumber(size)
-            else
-                callback({
-                    error = {
-                        code = "INVALID_SIZE",
-                        message = "Size must be 'small', 'medium', 'large', or a number"
-                    }
-                })
-                return
-            end
-            
-            progressScope:setCaption("Generating " .. pixelSize .. "px preview...")
-            progressScope:setPortionComplete(0.3)
-            
-            -- Generate preview
-            local previewGenerated = false
-            local previewError = nil
-            local jpegData = nil
-            
-            -- Keep the request handle referenced; otherwise Lightroom may cancel the request
-            local thumbRequest = photo:requestJpegThumbnail(pixelSize, pixelSize, function(jpg, errorMessage)
-                if errorMessage then
-                    logger:error("Preview generation error: " .. errorMessage)
-                    previewError = errorMessage
-                else
-                    jpegData = jpg
-                    logger:debug("Preview generated successfully, size: " .. string.len(jpg) .. " bytes")
-                end
-                previewGenerated = true
-            end)
-            
-            -- Wait for async operation to complete (with timeout)
-            local waited = 0
-            while not previewGenerated do
-                LrTasks.sleep(0.1)
-                waited = waited + 0.1
-                if waited >= PREVIEW_TIMEOUT then
-                    previewError = "timed out after " .. PREVIEW_TIMEOUT .. "s"
-                    break
-                end
-                if progressScope:isCanceled() then
-                    logger:info("Preview generation cancelled by user")
-                    callback({
-                        error = {
-                            code = "CANCELLED",
-                            message = "Preview generation cancelled by user"
-                        }
-                    })
-                    return
-                end
-            end
-            
-            thumbRequest = nil
-            if previewError then
-                callback({
-                    error = {
-                        code = "GENERATION_FAILED",
-                        message = "Failed to generate preview: " .. previewError
-                    }
-                })
-                return
-            end
-            
-            if not jpegData then
-                callback({
-                    error = {
-                        code = "NO_DATA",
-                        message = "Preview generation returned no data"
-                    }
-                })
-                return
-            end
-            
-            progressScope:setCaption("Processing preview data...")
-            progressScope:setPortionComplete(0.8)
-            
-            -- Check if data is too large for single JSON message (>10MB when base64 encoded)
-            local base64Size = math.ceil(string.len(jpegData) * 4 / 3)  -- base64 is ~33% larger
-            local useLargeDataTransfer = (base64Size > 10 * 1024 * 1024)  -- 10MB limit
-            
-            if useLargeDataTransfer then
-                -- For large data: return metadata only, client will request chunks separately
-                logger:info("Large preview detected (" .. base64Size .. " bytes base64), using chunked transfer")
-                
-                -- Store preview data globally for chunked retrieval
-                if not _G.LightroomPythonBridge.previewCache then
-                    _G.LightroomPythonBridge.previewCache = {}
-                end
-                
-                local previewId = photoId .. "_" .. os.time()
-                _G.LightroomPythonBridge.previewCache[previewId] = {
-                    data = jpegData,
-                    base64Encoded = base64Encode,
-                    timestamp = os.time(),
-                    size = string.len(jpegData)
-                }
-                
-                progressScope:setCaption("Preview prepared for chunked transfer")
-                progressScope:setPortionComplete(1.0)
-                
-                callback({
-                    result = {
-                        preview = "CHUNKED_TRANSFER",
-                        previewId = previewId,
-                        chunkSize = 1024 * 1024,  -- 1MB chunks
-                        info = {
-                            photoId = photoId,
-                            size = pixelSize,
-                            format = "jpeg",
-                            quality = quality,
-                            dataSize = string.len(jpegData),
-                            base64Encoded = base64Encode,
-                            timestamp = os.time(),
-                            transferMode = "chunked"
-                        }
-                    }
-                })
-            else
-                -- Small data: return directly as before
-                local previewData = jpegData
-                if base64Encode then
-                    previewData = LrStringUtils.encodeBase64(jpegData)
-                end
-                
-                progressScope:setCaption("Preview generated successfully")
-                progressScope:setPortionComplete(1.0)
-                
-                logger:info("Generated " .. pixelSize .. "px preview (" .. string.len(jpegData) .. " bytes)")
-                
-                callback({
-                    result = {
-                        preview = previewData,
-                        info = {
-                            photoId = photoId,
-                            size = pixelSize,
-                            format = "jpeg",
-                            quality = quality,
-                            dataSize = string.len(jpegData),
-                            base64Encoded = base64Encode,
-                            timestamp = os.time(),
-                            transferMode = "direct"
-                        }
-                    }
-                })
-            end
+            photo = catalog:getPhotoByLocalId(tonumber(photoId))
         end)
+
+        if not photo then
+            callback({
+                error = {
+                    code = "PHOTO_NOT_FOUND",
+                    message = "Photo with ID " .. photoId .. " not found"
+                }
+            })
+            return
+        end
+
+        local progressScope = LrProgressScope({
+            title = "Generating Preview",
+            caption = "Generating " .. pixelSize .. "px preview..."
+        })
+        progressScope:setPortionComplete(0.1)
+
+        local jpegData = nil
+        local usedMode = renderMode
+
+        if renderMode == "export" then
+            local data, err, timedOut = renderViaExportWithTimeout(photo, pixelSize, quality)
+            if timedOut then
+                logger:error("Export preview " .. err)
+                progressScope:done()
+                callback({
+                    error = {
+                        code = "EXPORT_TIMEOUT",
+                        message = "Preview export " .. err .. ". Lightroom may be waiting for an answer in a dialog "
+                            .. "(e.g. 'AI Updates Recommended'). Check the Lightroom window."
+                    }
+                })
+                return
+            end
+            if data then
+                jpegData = data
+            else
+                logger:error("Export preview failed (" .. tostring(err) .. "), falling back to thumbnail")
+                usedMode = "thumbnail"
+            end
+        end
+
+        if not jpegData then
+            local errCode, errMessage
+            jpegData, errCode, errMessage = renderViaThumbnail(catalog, photo, pixelSize, progressScope, logger)
+            if not jpegData then
+                progressScope:done()
+                callback({ error = { code = errCode, message = errMessage } })
+                return
+            end
+        end
+
+        progressScope:setCaption("Processing preview data...")
+        progressScope:setPortionComplete(0.8)
+
+        local info = {
+            photoId = photoId,
+            size = pixelSize,
+            format = "jpeg",
+            quality = quality,
+            dataSize = string.len(jpegData),
+            base64Encoded = base64Encode,
+            timestamp = os.time(),
+            renderMode = usedMode,
+        }
+
+        -- Check if data is too large for single JSON message (>10MB when base64 encoded)
+        local base64Size = math.ceil(string.len(jpegData) * 4 / 3)  -- base64 is ~33% larger
+        if base64Size > 10 * 1024 * 1024 then
+            -- For large data: return metadata only, client will request chunks separately
+            logger:info("Large preview detected (" .. base64Size .. " bytes base64), using chunked transfer")
+
+            if not _G.LightroomPythonBridge.previewCache then
+                _G.LightroomPythonBridge.previewCache = {}
+            end
+
+            local previewId = photoId .. "_" .. os.time()
+            _G.LightroomPythonBridge.previewCache[previewId] = {
+                data = jpegData,
+                base64Encoded = base64Encode,
+                timestamp = os.time(),
+                size = string.len(jpegData)
+            }
+
+            progressScope:setPortionComplete(1.0)
+            progressScope:done()
+
+            info.transferMode = "chunked"
+            callback({
+                result = {
+                    preview = "CHUNKED_TRANSFER",
+                    previewId = previewId,
+                    chunkSize = 1024 * 1024,  -- 1MB chunks
+                    info = info
+                }
+            })
+        else
+            local previewData = jpegData
+            if base64Encode then
+                previewData = LrStringUtils.encodeBase64(jpegData)
+            end
+
+            progressScope:setPortionComplete(1.0)
+            progressScope:done()
+
+            logger:info("Generated " .. pixelSize .. "px preview via " .. usedMode .. " (" .. string.len(jpegData) .. " bytes)")
+
+            info.transferMode = "direct"
+            callback({ result = { preview = previewData, info = info } })
+        end
     end)
 end
 
@@ -293,16 +374,8 @@ function PreviewModule.generateBatchPreviews(params, callback)
             local results = {}
         
             -- Determine pixel size
-        local pixelSize
-        if size == "small" then
-            pixelSize = 240
-        elseif size == "medium" then
-            pixelSize = 640
-        elseif size == "large" then
-            pixelSize = 1024
-        elseif tonumber(size) then
-            pixelSize = tonumber(size)
-        else
+        local pixelSize = SIZE_PRESETS[size] or tonumber(size)
+        if not pixelSize then
             callback({
                 error = {
                     code = "INVALID_SIZE",
@@ -457,11 +530,7 @@ function PreviewModule.getPreviewInfo(params, callback)
                 dimensions = metadata,
                 originalWidth = metadata and metadata.width or nil,
                 originalHeight = metadata and metadata.height or nil,
-                availableSizes = {
-                    small = 240,
-                    medium = 640,
-                    large = 1024
-                }
+                availableSizes = SIZE_PRESETS
             }
             
             logger:debug("Retrieved preview info for: " .. previewInfo.filename)

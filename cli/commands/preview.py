@@ -26,10 +26,16 @@ def generate_current(ctx, photo_id, dry_run, **kwargs):
 @click.option("--format", "fmt", default=None, type=str, help="Output format (default: jpeg)")
 @click.option("--quality", default=None, type=int, help="JPEG quality (default: 90)")
 @click.option("--base64/--no-base64", default=None, help="Base64 encode output (default: true)")
+@click.option(
+    "--render-mode",
+    default=None,
+    type=click.Choice(["export", "thumbnail"]),
+    help="export (default): render current develop settings; thumbnail: Lightroom preview cache",
+)
 @click.option("--dry-run", is_flag=True, default=False, help="Preview without executing")
 @json_input_options
 @click.pass_context
-def generate(ctx, photo_id, size, fmt, quality, base64, dry_run, **kwargs):
+def generate(ctx, photo_id, size, fmt, quality, base64, render_mode, dry_run, **kwargs):
     """Generate preview with specified size and format"""
     params = {"photoId": photo_id}
     if size is not None:
@@ -40,6 +46,8 @@ def generate(ctx, photo_id, size, fmt, quality, base64, dry_run, **kwargs):
         params["quality"] = quality
     if base64 is not None:
         params["base64"] = base64
+    if render_mode is not None:
+        params["renderMode"] = render_mode
     execute_command(ctx, "preview.generatePreview", params, timeout=120.0)
 
 

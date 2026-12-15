@@ -1725,6 +1725,15 @@ _register(
                 ParamType.BOOLEAN,
                 description="Base64 encode output (default: true)",
             ),
+            ParamSchema(
+                "renderMode",
+                ParamType.ENUM,
+                description=(
+                    "export (default): render current develop settings via a temporary export; "
+                    "thumbnail: Lightroom preview cache (may be stale after edits)"
+                ),
+                enum_values=["export", "thumbnail"],
+            ),
         ],
         timeout=120.0,
         response_fields=["path", "size", "format"],
