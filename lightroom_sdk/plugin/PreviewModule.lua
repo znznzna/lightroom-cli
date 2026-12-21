@@ -61,7 +61,8 @@ function PreviewModule.generatePreview(params, callback)
     local size = params.size or "large"  -- small, medium, large, or custom number
     local quality = params.quality or 90
     local format = params.format or "jpeg"
-    local base64Encode = params.base64 ~= false  -- default to true
+    -- Raw JPEG bytes cannot travel inside a JSON message, so params.base64 = false is ignored.
+    local base64Encode = true
     
     if not photoId then
         callback({
@@ -272,7 +273,8 @@ function PreviewModule.generateBatchPreviews(params, callback)
     local photoIds = params.photoIds
     local size = params.size or "medium"
     local quality = params.quality or 90
-    local base64Encode = params.base64 ~= false  -- default to true
+    -- Raw JPEG bytes cannot travel inside a JSON message, so params.base64 = false is ignored.
+    local base64Encode = true
     
     if not photoIds or type(photoIds) ~= "table" or #photoIds == 0 then
         callback({
