@@ -51,6 +51,20 @@ end
 
 local PreviewModule = {}
 
+-- getPhotoByLocalId can hand back an object for an ID that is not in the catalog,
+-- so a nil check alone is not enough. A real photo always has a UUID.
+local function findPhoto(catalog, photoId)
+    local photo = catalog:getPhotoByLocalId(tonumber(photoId))
+    if not photo then
+        return nil
+    end
+    local ok, uuid = LrTasks.pcall(function() return photo:getRawMetadata("uuid") end)
+    if ok and uuid then
+        return photo
+    end
+    return nil
+end
+
 -- Generate JPEG preview
 local PREVIEW_TIMEOUT = 60  -- seconds to wait for a thumbnail before giving up
 
@@ -79,7 +93,7 @@ function PreviewModule.generatePreview(params, callback)
         local catalog = LrApplication.activeCatalog()
         
         catalog:withReadAccessDo(function()
-            local photo = catalog:getPhotoByLocalId(tonumber(photoId))
+            local photo = findPhoto(catalog, photoId)
             
             if not photo then
                 callback({
@@ -326,7 +340,7 @@ function PreviewModule.generateBatchPreviews(params, callback)
                 progressScope:setCaption("Generating preview " .. i .. " of " .. #photoIds)
                 progressScope:setPortionComplete(i / #photoIds)
                 
-                local photo = catalog:getPhotoByLocalId(tonumber(photoId))
+                local photo = findPhoto(catalog, photoId)
                 
                 if not photo then
                     table.insert(results, {
@@ -434,7 +448,7 @@ function PreviewModule.getPreviewInfo(params, callback)
         local catalog = LrApplication.activeCatalog()
         
         catalog:withReadAccessDo(function()
-            local photo = catalog:getPhotoByLocalId(tonumber(photoId))
+            local photo = findPhoto(catalog, photoId)
             
             if not photo then
                 callback({
