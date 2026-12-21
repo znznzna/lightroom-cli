@@ -77,6 +77,56 @@ class ResilientSocketBridge:
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
     async def send_command(self, command: str, params=None, timeout=30.0):
+        response = await self._send_with_retry(command, params, timeout)
+        result = response.get("result") if isinstance(response, dict) else None
+        if isinstance(result, dict) and result.get("preview") == "CHUNKED_TRANSFER":
+            return await self._collect_preview_chunks(response, timeout)
+        return response
+
+    async def _collect_preview_chunks(self, response: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+        """Fetch a large preview piece by piece and return it like a directly transferred one.
+
+        The plugin answers with a previewId instead of the image when the Base64 data would be too
+        large for one message. Only Base64 chunks can travel inside JSON.
+        """
+        result = response["result"]
+        if not result.get("info", {}).get("base64Encoded", True):
+            return response
+
+        chunks: list[str] = []
+        total_size = None
+        while True:
+            chunk_response = await self._send_with_retry(
+                "preview.getPreviewChunk",
+                {
+                    "previewId": result["previewId"],
+                    "chunkIndex": len(chunks),
+                    "chunkSize": result["chunkSize"],
+                },
+                timeout,
+            )
+            if not chunk_response.get("success"):
+                return chunk_response
+            part = chunk_response["result"]
+            total_size = part["totalSize"]
+            chunks.append(part["chunk"])
+            if part["isLastChunk"]:
+                break
+            if not part["chunk"]:
+                break  # no progress: fail the size check below instead of looping forever
+
+        data = "".join(chunks)
+        if len(data) != total_size:
+            from .exceptions import LightroomSDKError
+
+            raise LightroomSDKError(
+                f"Preview transfer incomplete: got {len(data)} of {total_size} characters",
+                code="INCOMPLETE_TRANSFER",
+            )
+        rest = {k: v for k, v in result.items() if k not in ("previewId", "chunkSize")}
+        return {**response, "result": {**rest, "preview": data}}
+
+    async def _send_with_retry(self, command: str, params=None, timeout=30.0):
         if self._state == ConnectionState.SHUTDOWN:
             from .exceptions import ConnectionError as LRConnectionError
 
