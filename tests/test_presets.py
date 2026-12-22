@@ -23,7 +23,7 @@ def test_blur_background_preset():
 
 def test_warm_skin_preset():
     preset = AI_MASK_PRESETS["warm-skin"]
-    assert preset == {"Temp": 500, "Tint": 5, "Saturation": -10}
+    assert preset == {"Temperature": 10, "Tint": 5, "Saturation": -10}
 
 
 def test_enhance_landscape_preset():
