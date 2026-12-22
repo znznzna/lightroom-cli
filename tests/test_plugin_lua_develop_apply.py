@@ -41,7 +41,7 @@ local controller = {
 }
 local photo = { localIdentifier = 1 }
 local catalog = {
-    getPhotoByLocalId = function() return photo end,
+    getPhotoByLocalId = function(self, id) return id == 1 and photo or { localIdentifier = id } end,
     getAllPhotos = function() return { photo } end,
     getTargetPhoto = function() return photo end,
     getTargetPhotos = function() return { photo } end,
@@ -89,6 +89,12 @@ class TestDevelopModuleRequired:
     def test_applied_in_develop_module(self, rt, call):
         assert rt.eval(call + ".error") is None
         assert rt.eval("VALUES.Exposure") == 0.2
+
+
+def test_apply_refuses_a_photo_that_is_not_active(rt):
+    response = rt.eval("CALL('applySettings', { photoId = '2', settings = { Exposure = 0.2 } })")
+    assert response["error"]["code"] == "PHOTO_NOT_ACTIVE"
+    assert rt.eval("VALUES.Exposure") == 0
 
 
 class TestLocalPrefix:

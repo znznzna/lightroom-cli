@@ -595,6 +595,21 @@ function DevelopModule.applySettings(params, callback)
             return
         end
 
+        -- LrDevelopController always changes the active photo, whatever photoId says
+        local activePhoto = catalog:getTargetPhoto()
+        if not activePhoto or activePhoto.localIdentifier ~= photo.localIdentifier then
+            callback({
+                error = {
+                    code = "PHOTO_NOT_ACTIVE",
+                    message = "Photo " .. photoId .. " is not the active photo (active: "
+                        .. tostring(activePhoto and activePhoto.localIdentifier or "none")
+                        .. "). Select it first; nothing was changed.",
+                    severity = "error"
+                }
+            })
+            return
+        end
+
         -- Validate settings before applying
         local validSettings = {}
         local invalidSettings = {}
