@@ -6,7 +6,7 @@ AI_MASK_PRESETS: Dict[str, Dict[str, float]] = {
     "darken-sky": {"Exposure": -0.7, "Highlights": -30, "Saturation": 15},
     "brighten-subject": {"Exposure": 0.5, "Shadows": 20, "Clarity": 10},
     "blur-background": {"Sharpness": -80, "Clarity": -40},
-    "warm-skin": {"Temp": 500, "Tint": 5, "Saturation": -10},
+    "warm-skin": {"Temperature": 10, "Tint": 5, "Saturation": -10},
     "enhance-landscape": {"Clarity": 30, "Vibrance": 25, "Dehaze": 15},
 }
 

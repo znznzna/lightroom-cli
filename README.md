@@ -218,6 +218,7 @@ lr catalog create-virtual-copy        # Create virtual copy
 # Basic operations
 lr develop get-settings               # Get all develop settings
 lr develop set Exposure 1.5           # Set parameter
+lr develop set -- Exposure -0.13      # Negative values need "--"
 lr develop get Exposure               # Get single parameter
 lr develop auto-tone                  # AutoTone
 lr develop auto-wb                    # Auto White Balance
