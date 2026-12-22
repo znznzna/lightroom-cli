@@ -61,6 +61,95 @@ local function ensureLrModules()
     end
 end
 
+-- Develop values only take effect in the Develop module. Elsewhere setValue returns
+-- without an error and changes nothing, so refuse instead of reporting success.
+-- Returns true when the caller may continue; otherwise the callback has been answered.
+local function requireDevelopModule(callback)
+    if not LrApplicationView then return true end
+    local ok, name = ErrorUtils.safeCall(function() return LrApplicationView.getCurrentModuleName() end)
+    if not ok or type(name) ~= "string" or name == "develop" then return true end
+    callback({
+        error = {
+            code = "DEVELOP_MODULE_NOT_ACTIVE",
+            message = "Develop values can only be changed in the Develop module (current module: " .. name .. ")",
+            severity = "error"
+        }
+    })
+    return false
+end
+
+-- Local (mask) parameters start with "local_". Without the prefix Lightroom changes the
+-- GLOBAL slider of the same name. "Temp" is the name used by the AI mask presets.
+local function localParamName(param)
+    if string.match(param, "^local_") then return param end
+    if param == "Temp" then param = "Temperature" end
+    return "local_" .. param
+end
+
+-- Set a local parameter and read it back: Lightroom ignores values without an error while
+-- the mask is not ready. Returns the full parameter name and an error text (nil if applied).
+local function applyLocalValue(param, value)
+    local name = localParamName(param)
+    local expected = tonumber(value)
+    local actual = nil
+    for attempt = 1, 2 do
+        local setOk, setError = ErrorUtils.safeCall(function() LrDevelopController.setValue(name, value) end)
+        if not setOk then return name, tostring(setError) end
+        if not expected then return name, nil end  -- only numbers can be compared
+
+        local getOk, current = ErrorUtils.safeCall(function() return LrDevelopController.getValue(name) end)
+        actual = getOk and current or nil
+        if type(actual) == "number" and math.abs(actual - expected) <= 0.01 then return name, nil end
+        if attempt == 1 then LrTasks.sleep(1.0) end
+    end
+    return name, "Value not applied (read back " .. tostring(actual) .. ")"
+end
+
+-- Apply a table of local parameters. Returns applied values, errors and the applied count.
+local function applyLocalValues(settings)
+    local applied, errors, count = {}, {}, 0
+    for param, value in pairs(settings) do
+        local name, err = applyLocalValue(param, value)
+        if err then
+            errors[name] = err
+        else
+            applied[name] = value
+            count = count + 1
+        end
+    end
+    return applied, errors, count
+end
+
+-- Without a selected mask Lightroom still stores local values (for the next mask) and even
+-- returns them from getValue, so reading back is not enough: a mask must be selected.
+local function hasSelectedMask()
+    local ok, selected = ErrorUtils.safeCall(function() return LrDevelopController.getSelectedMask() end)
+    return ok and selected ~= nil and selected ~= false
+end
+
+local function requireSelectedMask()
+    if not hasSelectedMask() then
+        error("No mask is selected. Create or select a mask first.", 0)
+    end
+end
+
+-- AI masks are computed asynchronously. Wait until the new mask is selected (max. 15 s)
+-- and raise an error if Lightroom did not create one.
+local function waitForMask(maskId)
+    LrTasks.sleep(1.0)
+    local waited = 0
+    while not hasSelectedMask() do
+        if waited >= 15 then
+            error("Lightroom did not create the mask. No adjustments were applied.", 0)
+        end
+        LrTasks.sleep(0.5)
+        waited = waited + 0.5
+    end
+    if maskId then
+        ErrorUtils.safeCall(function() LrDevelopController.selectMask(maskId) end)
+    end
+end
+
 -- Get logger from global state (defensive)
 local function getLogger()
     if _G.LightroomPythonBridge and _G.LightroomPythonBridge.logger then
@@ -486,6 +575,8 @@ function DevelopModule.applySettings(params, callback)
         })
         return
     end
+
+    if not requireDevelopModule(callback) then return end
 
     logger:debug("Applying develop settings to photo: " .. photoId)
 
@@ -963,6 +1054,8 @@ function DevelopModule.setValue(params, callback)
         return
     end
     
+    if not requireDevelopModule(callback) then return end
+
     -- Define parameters that require numeric values with their valid ranges
     local parameterSpecs = {
         Exposure = { type = "number", min = -5.0, max = 5.0 },
@@ -3023,16 +3116,8 @@ function DevelopModule.createAIMaskWithAdjustments(params, callback)
         local adjustmentErrors = {}
 
         if adjustments and type(adjustments) == "table" then
-            for param, value in pairs(adjustments) do
-                local adjSuccess, adjError = ErrorUtils.safeCall(function()
-                    LrDevelopController.setValue(param, value)
-                end)
-                if adjSuccess then
-                    appliedAdjustments[param] = value
-                else
-                    adjustmentErrors[param] = tostring(adjError)
-                end
-            end
+            waitForMask(maskId)
+            appliedAdjustments, adjustmentErrors = applyLocalValues(adjustments)
         end
 
         local resultData = {
@@ -3137,8 +3222,11 @@ function DevelopModule.batchAIMask(params, callback)
                 local maskId = LrDevelopController.createNewMask("aiSelection", selectionType)
 
                 if adjustments and type(adjustments) == "table" then
-                    for param, value in pairs(adjustments) do
-                        LrDevelopController.setValue(param, value)
+                    waitForMask(maskId)
+                    local _, errors = applyLocalValues(adjustments)
+                    local name, message = next(errors)
+                    if name then
+                        error("Mask created, but " .. name .. " failed: " .. message, 0)
                     end
                 end
 
@@ -3371,6 +3459,7 @@ function DevelopModule.getLocalValue(params, callback)
         end
         
         -- Get the parameter value
+        param = localParamName(param)
         local value = LrDevelopController.getValue(param)
         local min, max = LrDevelopController.getRange(param)
         
@@ -3436,10 +3525,12 @@ function DevelopModule.setLocalValue(params, callback)
         end
         
         -- Set the parameter value
-        LrDevelopController.setValue(param, value)
+        requireSelectedMask()
+        local name, applyError = applyLocalValue(param, value)
+        if applyError then error(name .. ": " .. applyError, 0) end
         
         return {
-            param = param,
+            param = name,
             value = value,
             maskId = maskId,
             message = "Set local parameter value"
@@ -3487,27 +3578,15 @@ function DevelopModule.applyLocalSettings(params, callback)
         end
         
         -- Apply each setting
-        local appliedSettings = {}
-        local errors = {}
-        
-        for param, value in pairs(settings) do
-            local settingSuccess, settingError = ErrorUtils.safeCall(function()
-                LrDevelopController.setValue(param, value)
-            end)
-            
-            if settingSuccess then
-                appliedSettings[param] = value
-            else
-                errors[param] = tostring(settingError)
-            end
-        end
+        requireSelectedMask()
+        local appliedSettings, errors, settingCount = applyLocalValues(settings)
         
         return {
             appliedSettings = appliedSettings,
             errors = next(errors) and errors or nil,
             maskId = maskId,
-            settingCount = #appliedSettings,
-            message = "Applied " .. #appliedSettings .. " local settings"
+            settingCount = settingCount,
+            message = "Applied " .. settingCount .. " local settings"
         }
     end)
     
@@ -3634,20 +3713,10 @@ function DevelopModule.createMaskWithLocalAdjustments(params, callback)
         end
         
         -- Apply local settings to the mask
-        local appliedSettings = {}
-        local errors = {}
-        
-        for param, value in pairs(localSettings) do
-            local settingSuccess, settingError = ErrorUtils.safeCall(function()
-                LrDevelopController.setValue(param, value)
-            end)
-            
-            if settingSuccess then
-                appliedSettings[param] = value
-            else
-                errors[param] = tostring(settingError)
-            end
+        if maskType == "aiSelection" and next(localSettings) then
+            waitForMask(maskId)
         end
+        local appliedSettings, errors, settingCount = applyLocalValues(localSettings)
         
         return {
             maskId = maskId,
@@ -3655,8 +3724,8 @@ function DevelopModule.createMaskWithLocalAdjustments(params, callback)
             maskSubtype = maskSubtype,
             appliedSettings = appliedSettings,
             errors = next(errors) and errors or nil,
-            settingCount = #appliedSettings,
-            message = "Created mask with " .. #appliedSettings .. " local adjustments"
+            settingCount = settingCount,
+            message = "Created mask with " .. settingCount .. " local adjustments"
         }
     end)
     
